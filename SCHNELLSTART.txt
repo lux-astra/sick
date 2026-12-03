@@ -1,0 +1,19 @@
+S3000-Lidar – Schnellstart nach dem Entpacken
+
+In den Ordner s3000-lidar wechseln und die Python-Umgebung einrichten:
+  python3 -m venv .venv
+  .venv/bin/python -m pip install -r requirements.txt
+
+Simulation ohne Scanner: bash start-demo.sh
+Echte Scans auf diesem Laptop: bash start-live.sh --capture
+Bei einem anderen Adapter den Port im Startskript anpassen.
+
+Farbdemo ohne Installation: docs/objekt-demo.gif öffnen.
+Beispielaufnahme in der App öffnen:
+  .venv/bin/python -m s3000 --mode replay --replay captures/live-20261203-134749-vtL02b/scan.bin
+
+Die Beispielaufnahme enthält echte SICK-Scans und das zugehörige Diagnoselog.
+Das Log stammt aus einer früheren Programmversion.
+
+Die CDS-Startskripte setzen eine separate Installation der SICK-CDS-Software
+und der Wine-Umgebung voraus. Siehe docs/CDS.md.

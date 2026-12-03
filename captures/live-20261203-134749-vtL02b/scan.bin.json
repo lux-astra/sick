@@ -1,0 +1,8 @@
+{
+  "source": "serial",
+  "synthetic": false,
+  "port": "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_AL065B9H-if00-port0",
+  "baud": 500000,
+  "created_utc": "2026-12-03T12:47:50.228211+00:00",
+  "format": "raw serial bytes; replay timing is approximate"
+}

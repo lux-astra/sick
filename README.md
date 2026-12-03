@@ -2,20 +2,56 @@
 
 Lokales Python-Projekt für Arch Linux: **ohne Hardware sofort als Simulation nutzbar**. PyQtGraph zeigt eine bewegte 2D-Punktwolke. Simulation, Rohdaten-Wiedergabe und serieller Empfang verwenden denselben binären Decoder.
 
-## Schnellstart auf diesem Laptop
+## Schnellstart
+
+Alle Befehle im Projektordner ausführen. Einmalig die Python-Umgebung einrichten:
 
 ```bash
-cd /home/fox/school/5bhit/strohmer/s3000-lidar
-.venv/bin/python -m s3000
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
-Standardmäßig startet ausschließlich die **Simulation**. Sie öffnet keinen seriellen Port. Grüne Punkte zeigen einen synthetischen Raum mit bewegtem Hindernis. Die Anzeige ist klar als Simulation markiert.
+**1. Simulation (ohne Scanner):**
+
+```bash
+./start-demo.sh
+```
+
+Grüne Punkte zeigen einen synthetischen Raum mit bewegtem Hindernis; die Anzeige ist als Simulation markiert und öffnet keinen seriellen Port. Gegebenenfalls **Starten** klicken. Mausrad zoomt, Ziehen verschiebt die Ansicht.
+
+> Hinweis: Ohne Argumente startet `python -m s3000` inzwischen im seriellen Modus und verlangt `--port`. Für die Simulation `--mode demo` bzw. `start-demo.sh` verwenden.
+
+**2. Beispielaufnahme abspielen (echte Scans):**
+
+```bash
+.venv/bin/python -m s3000 --mode replay --replay captures/live-20261203-134749-vtL02b/scan.bin
+```
+
+**3. Live vom Scanner:**
+
+1. Scanner mit 24 V versorgen, RS422-Adapter per USB anschließen.
+2. Adapternamen ermitteln:
+   ```bash
+   ls /dev/serial/by-id/
+   ```
+3. Mit diesem Namen starten:
+   ```bash
+   ./start-live.sh --port /dev/serial/by-id/<NAME_AUS_SCHRITT_2>
+   # mit Aufnahme nach captures/ (--capture muss zuerst stehen):
+   ./start-live.sh --capture --port /dev/serial/by-id/<NAME_AUS_SCHRITT_2>
+   ```
+   Das Skript muss nicht angepasst werden; ein übergebenes `--port` ersetzt den eingetragenen Standardport. Standard sind 500000 Baud.
+
+| Anzeige | Prüfung |
+|---|---|
+| 0 Bytes | Versorgung, Verkabelung, Adapter ist wirklich RS422 |
+| Bytes, aber keine Scans | Baudrate falsch, z. B. `--baud 38400` oder die im Scanner konfigurierte Rate anhängen |
 
 ## Neuinstallation unter Arch Linux
 
 ```bash
 sudo pacman -S --needed python python-pip usbutils
-cd /home/fox/school/5bhit/strohmer/s3000-lidar
+cd <PROJEKTORDNER>
 python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m s3000

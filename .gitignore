@@ -17,7 +17,7 @@ logs/
 vendor/
 # Raw recordings and CSV exports grow quickly; keep only the reference capture
 captures/*
-!captures/live-20261203-134749-vtL02b/
+# !captures/live-20261203-134749-vtL02b/
 *.csv
 
 # --- VS Code ---

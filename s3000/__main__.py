@@ -17,6 +17,8 @@ def main():
     parser.add_argument('--headless',action='store_true')
     parser.add_argument('--seconds',type=float,default=10)
     parser.add_argument('--diagnose',action='store_true')
+    parser.add_argument('--detector',choices=['tracking','legacy'],default='tracking',
+                        help='Personenerkennung: tracking (neu) oder legacy (alte Referenzsektoren)')
     args=parser.parse_args()
     if args.diagnose:
         from serial.tools.list_ports import comports

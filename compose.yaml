@@ -1,0 +1,40 @@
+# S3000 Scan Studio in Docker.
+#
+# Recommended: ./start-docker.sh [--build]  (detects user, serial group and
+# display on Arch and Ubuntu, then runs `docker compose up`). Plain compose:
+#
+#   docker compose up --build     first start, or after code/requirements changed
+#   docker compose up             start (live scanner via start-live.sh)
+#   S3000_CMD="./start-demo.sh" docker compose up            simulation
+#   S3000_CMD="./start-live.sh --capture" docker compose up  live + recording to captures/
+#
+# The GUI opens on the host's Wayland display (X11 as fallback).
+services:
+  s3000:
+    build: .
+    image: s3000-scan-studio
+    command: ${S3000_CMD:-./start-live.sh}
+    init: true                      # forwards Ctrl+C / docker stop to the app
+    network_mode: none              # the app needs no network
+    # Run as the host user: owns the Wayland socket and the recorded files.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    # Host group that owns /dev/ttyUSB* (uucp on Arch: `stat -c %g /dev/ttyUSB0`).
+    group_add:
+      - "${SERIAL_GID:-984}"
+    environment:
+      WAYLAND_DISPLAY: wayland-0
+      DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: /tmp/.Xauthority
+      QT_QPA_PLATFORM: ${S3000_QT_PLATFORM:-wayland;xcb}
+    volumes:
+      # Wayland socket; start-docker.sh passes /dev/null on X11-only sessions.
+      - ${WAYLAND_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/1000}/${WAYLAND_DISPLAY:-wayland-0}}:/tmp/runtime/wayland-0
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+      - ${XAUTH_FILE:-/dev/null}:/tmp/.Xauthority:ro
+      - ./captures:/app/captures
+      - ./logs:/app/logs
+      # Whole /dev so the adapter may be (re)plugged at any time; access is
+      # limited to USB serial devices (major 188 = ttyUSB*) by the rule below.
+      - /dev:/dev
+    device_cgroup_rules:
+      - "c 188:* rmw"

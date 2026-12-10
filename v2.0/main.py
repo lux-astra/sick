@@ -1,30 +1,143 @@
+"""S3000 viewer: people and room from a SICK S3000 safety laser scanner.
+
+Sources (default: simulation):
+  --port PATH|auto     live scans from the RS422 adapter
+  --replay FILE        raw .bin recording
+
+Launch modes:
+  normal (default)     only the view, no buttons
+  --controls           toolbar: reset, settings, pause, fit view, view distance slider
+
+  --range METRES       view distance; missing or invalid = maximum (automatic zoom)
+"""
 import argparse
+import math
+import os
 import signal
+import sys
 
-from s3000.acquisition import Acquisition
+
+def replay_speed(text):
+    try:
+        value = float(text.replace(',', '.'))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a number")
+    if not math.isfinite(value) or value <= 0 or value > 100:
+        raise argparse.ArgumentTypeError(f"'{text}' must be between 0 and 100 (1 = real time)")
+    return value
 
 
-def main():
-    parser = argparse.ArgumentParser(description='S3000 people and object viewer')
+def check_source(port, replay):
+    """Return an error message if the chosen port or recording cannot be used."""
+    if replay:
+        if not os.path.isfile(replay):
+            return f"Recording '{replay}' not found."
+        if not os.access(replay, os.R_OK):
+            return f"Recording '{replay}' is not readable (check permissions)."
+    if port:
+        if not os.path.exists(port):
+            return (f"Port '{port}' does not exist. Is the adapter plugged in? "
+                    "Available ports: ./start.sh --list-ports  (or --port auto)")
+        if not os.access(port, os.R_OK | os.W_OK):
+            return (f"No permission for '{port}'. Add your user to the uucp (Arch) or dialout (Debian/Ubuntu) group "
+                    "and log in again (see README).")
+    return None
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description='S3000 people and room viewer',
+        epilog='Examples:  ./start.sh --port auto   ·   ./start.sh --controls --range 8   ·   ./start.sh --list-ports')
     source = parser.add_mutually_exclusive_group()
-    source.add_argument('--port', help='Read live scans from this serial port')
-    source.add_argument('--replay', help='Read scans from a raw .bin recording')
+    source.add_argument('--port', help="serial port of the RS422 adapter, or 'auto'")
+    source.add_argument('--replay', metavar='FILE', help='play a raw recording (.bin)')
     parser.add_argument('--baud', type=int, default=500000,
-                        choices=(9600, 19200, 38400, 125000, 250000, 500000))
-    args = parser.parse_args()
+                        choices=(9600, 19200, 38400, 125000, 250000, 500000),
+                        help='baud rate as configured in the scanner (default 500000)')
+    parser.add_argument('--range', dest='view_range', metavar='METRES',
+                        help='view distance in metres (0.5–49). Missing or invalid: maximum')
+    parser.add_argument('--controls', action='store_true',
+                        help='show controls (reset, settings, pause, view distance)')
+    parser.add_argument('--fullscreen', action='store_true', help='start in full screen (F11 toggles)')
+    parser.add_argument('--speed', type=replay_speed, default=1.,
+                        help='playback speed for --replay (e.g. 0.5, 1, 4)')
+    parser.add_argument('--list-ports', action='store_true', help='list serial adapters and exit')
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.list_ports:
+        from s3000.ports import print_ports
+        print_ports()
+        return 0
+
+    from s3000.gui import describe_range
+    view_range, message = describe_range(args.view_range, english=True)
+    if message:
+        print(f'Note --range: {message}.', file=sys.stderr)
+
+    port = args.port
+    if port == 'auto':
+        from s3000.ports import auto_port
+        port, error = auto_port()
+        if port is None:
+            print(error, file=sys.stderr)
+            return 2
+        print(f'Adapter: {port}')
+
+    error = check_source(port, args.replay)
+    if error:
+        print(error, file=sys.stderr)
+        return 2
 
     from PyQt6.QtWidgets import QApplication
+    from s3000.acquisition import Acquisition
     from s3000.gui import ScanWindow
 
-    mode = 'serial' if args.port else 'replay' if args.replay else 'demo'
-    worker = Acquisition(mode=mode, port=args.port or '', baud=args.baud, replay=args.replay or '')
-    app = QApplication([])
-    window = ScanWindow(worker)
-    window.show()
-    signal.signal(signal.SIGINT, lambda *_: window.close())
-    signal.signal(signal.SIGTERM, lambda *_: window.close())
+    mode = 'serial' if port else 'replay' if args.replay else 'demo'
+    worker = Acquisition(mode=mode, port=port or '', baud=args.baud, replay=args.replay or '', speed=args.speed)
+    app = QApplication(sys.argv[:1])
+    window = ScanWindow(worker, controls=args.controls, view_range=view_range)
+    window.showFullScreen() if args.fullscreen else window.show()
+    install_quit_handlers(app, window)
     return app.exec()
 
 
+def install_quit_handlers(app, window):
+    """Ctrl+C in the terminal and docker/systemd stop close the window cleanly.
+
+    The first signal closes the window (worker thread is stopped, settings are
+    saved); a second one exits immediately in case shutdown hangs.
+    """
+    from PyQt6.QtCore import QTimer
+
+    def quit_handler(signum, _frame):
+        if getattr(quit_handler, 'called', False):
+            print('\nKilled.', file=sys.stderr)
+            os._exit(128 + signum)
+        quit_handler.called = True
+        print('\nShutting down … (press Ctrl+C again to force)', file=sys.stderr)
+        window.close()
+        app.quit()
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, quit_handler)
+    # Qt's event loop runs in C++; Python only sees signals when it gets
+    # control, so wake it regularly independent of the GUI's own timers.
+    wake = QTimer(app)
+    wake.timeout.connect(lambda: None)
+    wake.start(100)
+    app._quit_wake_timer = wake
+
+
+def run(argv=None):
+    try:
+        return main(argv)
+    except KeyboardInterrupt:          # Ctrl+C before the window was open
+        print('\nAborted.', file=sys.stderr)
+        return 130
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(run())

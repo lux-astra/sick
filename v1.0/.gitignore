@@ -1,36 +1,8 @@
-# --- Python ---
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-*.egg-info/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
+# General rules (venv, caches, logs, editors, OS) are in the root .gitignore.
 
-# --- Project ---
-# Runtime logs (rotating, written by s3000)
-logs/
 # SICK CDS Wine prefix, installers and serial debug logs (large, machine-specific)
 vendor/
-# Raw recordings and CSV exports grow quickly; keep only the reference capture
+# Raw recordings and CSV exports grow quickly; only the reference capture is tracked
 captures/*
-# !captures/live-20261203-134749-vtL02b/
+!captures/live-20261203-134749-vtL02b/
 *.csv
-
-# --- VS Code ---
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
-*.code-workspace
-.history/
-
-# --- OS / editor clutter ---
-.DS_Store
-Thumbs.db
-*~
-*.swp

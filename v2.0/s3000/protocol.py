@@ -49,21 +49,21 @@ class UnsupportedFrame(ValueError):
 
 def decode(frame: bytes) -> Scan:
     if len(frame) < 26 or frame[:6] != SYNC:
-        raise ValueError('Ungültiger Telegrammkopf')
+        raise ValueError('invalid telegram header')
     if int.from_bytes(frame[6:8], 'big') * 2 + 4 != len(frame):
-        raise ValueError('Ungültige Telegrammlänge')
+        raise ValueError('invalid telegram length')
     if crc16(frame[4:-2]) != int.from_bytes(frame[-2:], 'little'):
-        raise ValueError('CRC stimmt nicht')
+        raise ValueError('CRC mismatch')
     version, status, number, telegram = struct.unpack_from('<HHIH', frame, 10)
     if frame[8] != 0xff or frame[9] != 7:
-        raise UnsupportedFrame('Nur direkt angeschlossener Standalone/Host (Adresse 7) unterstützt')
+        raise UnsupportedFrame('only a directly connected standalone/host scanner (address 7) is supported')
     if version not in (0x102, 0x103):
-        raise UnsupportedFrame(f'Unbekannte Protokollversion 0x{version:04x}')
+        raise UnsupportedFrame(f'unknown protocol version 0x{version:04x}')
     if frame[20:24] != b'\xbb\xbb\x11\x11':
-        raise UnsupportedFrame('Kein reiner Distanzblock BBBB / Messbereich 1111')
+        raise UnsupportedFrame('not a plain distance block BBBB / measuring range 1111')
     count = (len(frame) - 26) // 2
     if count not in (381, 761):
-        raise UnsupportedFrame(f'{count} Messwerte: nur vollständige 190°-Scans mit 381/761 Punkten unterstützt')
+        raise UnsupportedFrame(f'{count} values: only complete 190° scans with 381/761 points are supported')
     words = struct.unpack_from(f'<{count}H', frame, 24)
     return Scan(number, telegram, version, status, frame[9], words)
 

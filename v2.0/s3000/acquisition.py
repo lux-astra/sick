@@ -1,127 +1,131 @@
-import json
+"""Background thread: read scans (serial, replay or simulation) and process every one.
+
+Detection runs here, on every scan, so tracking never skips scans because the
+window is busy drawing. The GUI only picks up the latest result.
+
+Timestamps: live scans use the arrival time. Replay and simulation use the
+scanner's scan period (SCAN_PERIOD) so tracking sees real time steps, and they
+are paced to real time (replay speed adjustable).
+"""
+from dataclasses import dataclass
 import logging
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
 import threading
 import time
-from datetime import datetime, timezone
+
+from .detection import Detector
 from .protocol import StreamDecoder
-from .simulator import make_frame
+from .simulator import SCAN_PERIOD, demo_scene
+
+
+@dataclass
+class Snapshot:
+    scan: object                 # latest protocol.Scan or None
+    result: object               # latest detection.Result or None
+    received: float | None       # time.monotonic() of the latest scan
+    state: str
+    error: str
+    stats: dict
+    finished: bool               # replay reached its end
 
 
 class Acquisition:
-    def __init__(self, mode='demo', port='', baud=38400, replay='', record='', pace=.1):
-        self.mode, self.port, self.baud = mode, port, baud
-        self.replay, self.record, self.pace = replay, record, pace
+    def __init__(self, mode='demo', port='', baud=500000, replay='', speed=1.):
+        self.mode, self.port, self.baud, self.replay = mode, port, baud, replay
+        self.speed = max(.05, speed)
         self.decoder = StreamDecoder()
-        self.latest = None
-        self.last_scan = None
-        self.state = 'Bereit'
-        self.error = ''
-        self.stop_event = threading.Event()
-        self.lock = threading.Lock()
+        self.detector = Detector()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._reset = threading.Event()
+        self._scan = self._result = self._received = None
+        self._state, self._error, self._finished = 'Bereit', '', False
         self.thread = None
 
     def start(self):
-        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread = threading.Thread(target=self._run, name='acquisition', daemon=True)
         self.thread.start()
 
     def stop(self):
-        self.stop_event.set()
+        self._stop.set()
         if self.thread:
             self.thread.join(timeout=2)
 
+    def reset(self):
+        """Forget background, room and people; relearn from the next scans."""
+        self._reset.set()
+
     def snapshot(self):
-        with self.lock:
-            return dict(scan=self.latest, last_scan=self.last_scan, state=self.state,
-                        error=self.error or self.decoder.last_error, stats=dict(self.decoder.stats))
+        with self._lock:
+            return Snapshot(self._scan, self._result, self._received, self._state,
+                            self._error or self.decoder.last_error, dict(self.decoder.stats), self._finished)
 
-    def set_state(self, state, error=''):
-        with self.lock:
-            self.state, self.error = state, error
-        logging.info('%s %s', state, error)
+    def _set_state(self, state, error=''):
+        with self._lock:
+            self._state, self._error = state, error
 
-    def run(self):
-        source = capture = None
+    def _process(self, scan, timestamp):
+        if self._reset.is_set():
+            self._reset.clear()
+            self.detector = Detector()
+        result = self.detector.update(scan, timestamp)
+        with self._lock:
+            self._scan, self._result, self._received = scan, result, time.monotonic()
+
+    def _run(self):
         try:
-            if self.record:
-                path = Path(self.record)
-                # Never silently overwrite a capture.
-                capture = path.open('xb')
-                metadata = {'source': self.mode, 'synthetic': self.mode == 'demo',
-                            'port': self.port, 'baud': self.baud,
-                            'created_utc': datetime.now(timezone.utc).isoformat(),
-                            'format': 'raw serial bytes; replay timing is approximate'}
-                Path(str(path)+'.json').write_text(json.dumps(metadata, indent=2))
-            if self.mode == 'serial':
-                import serial
-                source = serial.Serial(port=None, baudrate=self.baud, timeout=.1, exclusive=True,
-                                       bytesize=8, parity='N', stopbits=1, xonxoff=False, rtscts=False, dsrdtr=False)
-                source.dtr = False
-                source.rts = False
-                source.port = self.port
-                source.open()
-                self.set_state('Verbunden · warte auf Telegramme')
-            elif self.mode == 'replay':
-                source = open(self.replay, 'rb')
-                self.set_state('Wiedergabe · Zeitverlauf angenähert')
-            else:
-                self.set_state('SIMULATION · keine echten Messdaten')
-            number = 0
-            started = last_warning = time.monotonic()
-            while not self.stop_event.is_set():
-                if self.mode == 'demo':
-                    # Let the viewer learn the fixed room before the object enters.
-                    data = make_frame(number, include_object=number >= 20)
-                    number += 1
-                else:
-                    data = source.read(2048 if self.mode == 'replay' else min(4096, max(1, source.in_waiting)))
-                    if not data and self.mode == 'replay':
-                        self.set_state('Wiedergabe beendet')
-                        break
-                if capture and data:
-                    capture.write(data)
-                    capture.flush()
-                with self.lock:
-                    before = self.decoder.stats['crc_errors'] + self.decoder.stats['unsupported']
-                    scans = self.decoder.feed(data)
-                    if scans:
-                        self.latest = scans[-1]
-                        self.last_scan = time.monotonic()
-                    after = self.decoder.stats['crc_errors'] + self.decoder.stats['unsupported']
-                now = time.monotonic()
-                if after > before and now-last_warning >= 2:
-                    logging.warning(self.decoder.last_error)
-                    last_warning = now
-                if self.mode == 'serial' and now - (self.last_scan or started) > 5 and now-last_warning >= 5:
-                    self.set_state('Keine gültigen Scans seit mindestens 5 s', 'Baudrate / RS422 / Dauerausgabe prüfen')
-                    last_warning = now
-                elif scans and self.mode == 'serial':
-                    with self.lock:
-                        self.state, self.error = 'Empfange Scans', ''
-                if self.mode != 'serial':
-                    self.stop_event.wait(self.pace)
-        except Exception as e:
-            self.set_state('Fehler', str(e))
-            logging.exception('Erfassung fehlgeschlagen')
+            {'serial': self._run_serial, 'replay': self._run_replay}.get(self.mode, self._run_demo)()
+        except Exception as e:      # shown in the window; the thread ends
+            logging.exception('Acquisition failed')
+            self._set_state('Fehler', str(e))
+
+    def _run_serial(self):
+        import serial
+        port = serial.Serial(port=None, baudrate=self.baud, timeout=.1, exclusive=True, bytesize=8,
+                             parity='N', stopbits=1, xonxoff=False, rtscts=False, dsrdtr=False)
+        port.dtr = port.rts = False          # passive: never send anything to the scanner
+        port.port = self.port
+        port.open()
+        self._set_state('Verbunden · warte auf Scans')
+        try:
+            while not self._stop.is_set():
+                data = port.read(max(1, min(4096, port.in_waiting)))
+                for scan in self.decoder.feed(data):
+                    self._process(scan, time.monotonic())
+                    self._set_state('Empfange Scans')
         finally:
-            if source:
-                source.close()
-            if capture:
-                capture.close()
-                stats = self.snapshot()['stats']
-                logging.info(
-                    'Aufnahme gespeichert: %s · Bytes=%d Scans=%d CRC-Fehler=%d Nicht unterstützt=%d',
-                    self.record, stats.get('bytes', 0), stats.get('scans', 0),
-                    stats.get('crc_errors', 0), stats.get('unsupported', 0),
-                )
-            if self.stop_event.is_set():
-                self.set_state('Gestoppt')
+            port.close()
 
+    def _run_replay(self):
+        self._set_state('Wiedergabe')
+        with open(self.replay, 'rb') as source:
+            started = time.monotonic()
+            virtual = 0.
+            while not self._stop.is_set():
+                data = source.read(1024)
+                if not data:
+                    break
+                for scan in self.decoder.feed(data):
+                    virtual += SCAN_PERIOD
+                    delay = started + virtual / self.speed - time.monotonic()
+                    if delay > 0 and self._stop.wait(delay):
+                        return
+                    self._process(scan, virtual)
+        with self._lock:
+            self._finished = True
+        self._set_state('Ende der Aufzeichnung')
 
-def setup_logging(path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    console = logging.StreamHandler()
-    console.setLevel(logging.INFO)
-    handlers = [console, RotatingFileHandler(path, maxBytes=2_000_000, backupCount=3)]
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', handlers=handlers)
+    def _run_demo(self):
+        from .protocol import decode
+        self._set_state('Simulation')
+        scene = demo_scene()
+        started = time.monotonic()
+        number = 0
+        while not self._stop.is_set():
+            delay = started + number * SCAN_PERIOD - time.monotonic()
+            if delay > 0 and self._stop.wait(delay):
+                return
+            frame = scene.frame(number)
+            self.decoder.stats['bytes'] += len(frame)
+            self.decoder.stats['scans'] += 1
+            self._process(decode(frame), number * SCAN_PERIOD)
+            number += 1

@@ -1,3 +1,6 @@
-.venv/
-__pycache__/
-*.py[cod]
+# General rules (venv, caches, logs, editors, OS) are in the root .gitignore.
+
+# Recordings and exports made while testing
+*.bin
+*.csv
+captures/

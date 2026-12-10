@@ -1,0 +1,13 @@
+.git
+.venv
+.vscode
+__pycache__
+*.pyc
+captures
+logs
+vendor
+docs
+*.pdf
+*.jpg
+*.png
+*.gif

@@ -1,0 +1,4 @@
+pyserial>=3.5,<4
+numpy>=1.25,<3
+pyqtgraph>=0.13.7,<0.15
+PyQt6>=6.6,<7

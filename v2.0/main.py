@@ -3,6 +3,7 @@
 Sources (default: simulation):
   --port PATH|auto     live scans from the RS422 adapter
   --replay FILE        raw .bin recording
+  --record FILE        with --port: also save the raw stream (replay it later with --replay)
 
 Launch modes:
   normal (default)     only the view, no buttons
@@ -27,8 +28,18 @@ def replay_speed(text):
     return value
 
 
-def check_source(port, replay):
+def check_source(port, replay, record=None):
     """Return an error message if the chosen port or recording cannot be used."""
+    if record:
+        if not port:
+            return '--record needs a live scanner (--port).'
+        folder = os.path.dirname(os.path.abspath(record))
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            pass
+        if os.path.isdir(record) or not os.path.isdir(folder) or not os.access(folder, os.W_OK):
+            return f"Cannot write recording '{record}' (missing folder or no permission)."
     if replay:
         if not os.path.isfile(replay):
             return f"Recording '{replay}' not found."
@@ -51,6 +62,8 @@ def build_parser():
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--port', help="serial port of the RS422 adapter, or 'auto'")
     source.add_argument('--replay', metavar='FILE', help='play a raw recording (.bin)')
+    parser.add_argument('--record', metavar='FILE',
+                        help='with --port: save the raw scanner stream to FILE (appends; play with --replay)')
     parser.add_argument('--baud', type=int, default=500000,
                         choices=(9600, 19200, 38400, 125000, 250000, 500000),
                         help='baud rate as configured in the scanner (default 500000)')
@@ -86,7 +99,7 @@ def main(argv=None):
             return 2
         print(f'Adapter: {port}')
 
-    error = check_source(port, args.replay)
+    error = check_source(port, args.replay, args.record)
     if error:
         print(error, file=sys.stderr)
         return 2
@@ -96,7 +109,10 @@ def main(argv=None):
     from s3000.gui import ScanWindow
 
     mode = 'serial' if port else 'replay' if args.replay else 'demo'
-    worker = Acquisition(mode=mode, port=port or '', baud=args.baud, replay=args.replay or '', speed=args.speed)
+    worker = Acquisition(mode=mode, port=port or '', baud=args.baud, replay=args.replay or '', speed=args.speed,
+                         record=args.record or '')
+    if args.record:
+        print(f'Recording raw scans to {args.record}')
     app = QApplication(sys.argv[:1])
     window = ScanWindow(worker, controls=args.controls, view_range=view_range)
     window.showFullScreen() if args.fullscreen else window.show()

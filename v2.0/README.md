@@ -31,7 +31,7 @@ python -m venv .venv
 
 Invalid values never crash the viewer. The field turns red, a short note says what was wrong (not a number, above 49 m, ≤ 0, below 0.5 m → set to 0.5 m), and the view falls back to the maximum. On the command line the same note is printed to stderr.
 
-Other options: `--replay FILE.bin` plays a raw recording (`--speed 2` plays it twice as fast), `--baud` sets the scanner's baud rate (default 500000), `--fullscreen` starts in full screen. `./start.sh --help` lists everything.
+Other options: `--record FILE.bin` saves the live stream (see [Recording real data](#recording-real-data)), `--replay FILE.bin` plays a raw recording (`--speed 2` plays it twice as fast), `--baud` sets the scanner's baud rate (default 500000), `--fullscreen` starts in full screen. `./start.sh --help` lists everything.
 
 The start checks its inputs first: a port that doesn't exist or isn't accessible (missing `uucp`/`dialout` group), a missing recording, or a `--speed` that isn't a number between 0 and 100 stops with a clear message and exit code 2.
 
@@ -80,7 +80,15 @@ Keep the area clear for about half a second after start, while the viewer learns
 
 ## How detection works
 
-`s3000/background.py` learns the usual range of every laser ray. Returns clearly in front of that are foreground. `s3000/detection.py` groups them into leg and body shapes, pairs legs into people, and tracks each person with a Kalman filter. A track becomes a person once it has enough leg/body evidence and has actually moved, so chairs and boxes don't count. People who stop stay tracked. Someone walking behind another person keeps their ID. `s3000/room.py` turns the learned background into walls, corners, hidden wall parts and objects.
+`s3000/background.py` learns the usual range of every laser ray. Returns clearly in front of that are foreground. `s3000/detection.py` groups them into clusters (leg, body, a wide blob, or a speck of one or two returns) and tracks each person with a Kalman filter:
+
+- **Track first, then new people.** Every known person looks for the best explanation near where they should be: both legs, a body, one leg, their slice of a wide blob (people walking shoulder to shoulder), or, far away, a single return. Each return belongs to only one person, and established people choose first. Only what is left over can start a new person.
+- **Legs side by side are at most about 30 cm apart** across the walking direction. So one leg each from two people walking one behind the other is never mistaken for one person.
+- **Shown once it is clearly a person:** enough leg/body evidence and it has actually moved, so chairs and boxes don't count. People who stop stay tracked.
+- **Occlusion-aware:** someone walking behind another person keeps their ID. Only misses where the person should have been visible count against them.
+- **Short losses don't cost the ID:** a person lost for up to 3 s (dropouts, dark clothes) gets their old ID back as soon as they are seen again nearby, without having to walk again first.
+
+`s3000/room.py` turns the learned background into walls, corners, hidden wall parts and objects.
 
 Every scan is processed (about 33 per second), independent of the screen refresh.
 
@@ -91,4 +99,15 @@ Every scan is processed (about 33 per second), independent of the screen refresh
 .venv/bin/python tools/evaluate.py
 ```
 
-`tools/evaluate.py` measures detection on simulated scenes with known ground truth: recall, false markers, ID switches, position error. `--other DIR` compares another detector package that uses the previous v2.0 API.
+`tools/evaluate.py` measures detection on simulated scenes with known ground truth: recall, false markers, ID switches, marker dropouts, jitter, position error and time to first detection. Scenes marked "(real)" add what real S3000 data shows: about 3 % random no-returns (reported as 5 cm), more on dark clothing, flicker at depth edges and rare larger range errors. `--baseline DIR` compares against another `s3000` package in `DIR` (e.g. an older copy), `--only TEXT` runs a subset.
+
+### Recording real data
+
+The simulation is only an approximation. If detection misbehaves in your room, record it and replay it later (or hand the file over for tuning):
+
+```bash
+./start.sh --port auto --record captures/hallway.bin   # watch live and save the raw stream
+./start.sh --replay captures/hallway.bin               # play it back, same detection
+```
+
+Recording only writes the bytes received from the scanner to the file; nothing is ever sent to the scanner. Files are appended to, and `*.bin` is git-ignored.

@@ -5,20 +5,26 @@ Per scan (see Detector.update):
 1. Blinded scans (lockout, covered window) are skipped; tracks just coast.
 2. The per-ray background (background.py) marks foreground: returns clearly
    nearer than the learned room.
-3. Foreground returns are grouped into clusters. Returns on learned walls and
-   static objects are dropped (edge noise, not people).
-4. Clusters become person hypotheses: two leg-sized clusters close together
-   (a pair of legs, strongest evidence), one body-sized cluster, or a single
-   leg (weakest; the other leg may be hidden).
-5. A constant-velocity Kalman filter per track, with gated nearest-neighbour
-   association. Each track collects evidence (log-odds style): leg/body shape
-   adds, a miss where the person should have been visible subtracts, a miss
-   behind something nearer (occlusion) costs nothing, so people keep their ID
-   when someone walks in front of them.
-6. A track is shown as a person once it has enough evidence and has actually
+3. Foreground returns are grouped into clusters (leg, body, wide, or a
+   speck of one or two returns). Returns on learned walls and static objects
+   are dropped (edge noise, not people).
+4. Track-guided association: every existing track (a constant-velocity Kalman
+   filter) looks for its best explanation near its predicted position: a pair
+   of legs, a body, a single leg, a slice of a wide blob (people walking
+   shoulder to shoulder) or, far away, a speck. Each return can belong to only
+   one person, established people choose first. This keeps people apart that
+   walk close together and keeps far people with only a few returns.
+5. Leftover clusters start new tracks: two legs close together, a body, or a
+   single leg. Near a person who was just lost, a new track takes over that
+   person's ID right away.
+6. Each track collects evidence (log-odds style): leg/body shape adds, a miss
+   where the person should have been visible subtracts, a miss behind
+   something nearer (occlusion) costs nothing, so people keep their ID when
+   someone walks in front of them.
+7. A track is shown as a person once it has enough evidence and has actually
    moved. Static clutter never moves, so it never turns into a person; a
    person who stops stays tracked.
-7. The room model (room.py) is rebuilt from the background when it changed.
+8. The room model (room.py) is rebuilt from the background when it changed.
 """
 from collections import deque
 from dataclasses import dataclass, field
@@ -42,10 +48,17 @@ LEG_WIDTH = (.03, .25)           # m
 BODY_WIDTH = (.25, .8)           # m
 LEG_PAIR = (.08, .65)            # m between the two leg centres
 LEG_RANGE_DIFFERENCE = .45       # m
+TYPICAL_LEG_SPACING = .35        # m, wider pairs cost extra (could be two people's legs)
+STANCE_WIDTH = .32               # m, legs side by side across the walking direction at most
+STANCE_SPEED = .3                # m/s, above this the walking direction is known
 LEG_OFFSET, BODY_OFFSET = .05, .1   # m from the visible surface back to the centre
 
+PART_RADIUS = .35               # m around a prediction: a person's slice of a wide blob
+# Cost added to the distance when choosing what explains a track (m)
+KIND_COST = {'pair': 0., 'body': 0., 'part': .05, 'leg': .1, 'speck': .15}
+
 # Evidence per observation (log-odds style)
-EVIDENCE = {'pair': .8, 'body': .45, 'leg': .2}
+EVIDENCE = {'pair': .8, 'body': .45, 'part': .3, 'leg': .2, 'speck': .05}
 MISS_PENALTY = .35               # per scan the person should have been visible but was not
 CONFIRM_EVIDENCE = 3.
 CONFIRM_TRAVEL = .4              # m from where the track appeared
@@ -54,7 +67,7 @@ MAX_EVIDENCE = 12.
 
 # Kalman filter
 ACCELERATION_NOISE = 3.          # m/s^2, people stop and turn quickly
-MEASUREMENT_NOISE = {'pair': .05, 'body': .07, 'leg': .1}
+MEASUREMENT_NOISE = {'pair': .05, 'body': .07, 'part': .1, 'leg': .12, 'speck': .15}
 GATE = 13.8                      # chi-square, 2 dof, 99.9 %
 MAX_GATE_DISTANCE = 1.           # m
 NEAR_GATE = .4                   # m, always close enough (sharp turns beat the filter)
@@ -68,6 +81,8 @@ COASTING_AFTER = .15             # s, then the marker is drawn as "predicted"
 COAST_DAMPING = .5               # s, velocity decay while unobserved (people stop and turn)
 SHOW_COASTING = 1.               # s a predicted marker stays on screen
 REACQUIRE_DISTANCE = 1.2         # m from the last real observation of a lost person
+LOST_MEMORY = 3.                 # s a dropped person can still come back with the same ID
+LOST_SPEED = .8                  # m/s the search radius around a lost person grows
 DUPLICATE_DISTANCE = .35         # m
 STILL_RELEASE = 120.             # s without moving: release a static "person"
 TRAIL_SECONDS = 6.
@@ -103,10 +118,20 @@ class Result:
 
 
 @dataclass
+class Cluster:
+    rays: np.ndarray
+    points: np.ndarray
+    centre: np.ndarray
+    width: float
+    kind: str                    # 'leg', 'body', 'wide' or 'speck'
+
+
+@dataclass
 class Hypothesis:
     position: np.ndarray
-    kind: str                    # 'pair', 'body' or 'leg'
+    kind: str                    # 'pair', 'body', 'part', 'leg' or 'speck'
     rays: np.ndarray
+    cost: float = 0.             # extra association cost (m) for unlikely shapes
 
 
 class _Track:
@@ -208,6 +233,7 @@ class Detector:
     def __init__(self):
         self.background = Background()
         self.tracks = []
+        self.lost = []               # (track, lost at): recently dropped people
         self.room = None
         self.static_edges = np.empty((0, 2, 2))
         self._room_version = -1
@@ -238,8 +264,8 @@ class Detector:
             return Result(now, [], False, status=scan.status, room=self.room)
         foreground, _ = classified
 
-        hypotheses = self._hypotheses(foreground, points, distances)
-        self._associate(hypotheses, now, distances, valid)
+        clusters = self._clusters(foreground, points, distances)
+        self._associate(clusters, now, distances, valid)
         self._expire(now)
         return Result(now, self._people(now), True, status=scan.status,
                       foreground=foreground, room=self.room)
@@ -262,7 +288,7 @@ class Detector:
                 protected |= valid & (np.linalg.norm(points - track.position, axis=1) < PROTECT_RADIUS)
         return protected
 
-    # ----------------------------------------------------- hypotheses
+    # ------------------------------------------------------- clusters
     def _clusters(self, foreground, points, distances):
         rays = np.flatnonzero(foreground)
         if not len(rays):
@@ -283,87 +309,158 @@ class Detector:
             pts = points[group]
             centre = pts.mean(axis=0)
             distance = np.linalg.norm(centre)
-            if len(group) < (MIN_POINTS_CLOSE if distance < CLOSE_RANGE else MIN_POINTS_FAR):
-                continue
             if distance < MIN_PERSON_RANGE:
                 continue
             if np.mean(room_model.near_edges(pts, self.static_edges, STATIC_EDGE_DISTANCE)) > .5:
                 continue
             width = float(np.linalg.norm(pts[-1] - pts[0]))
-            clusters.append((group, centre, width))
+            if len(group) < (MIN_POINTS_CLOSE if distance < CLOSE_RANGE else MIN_POINTS_FAR) \
+                    or width < LEG_WIDTH[0]:
+                kind = 'speck'
+            elif width <= LEG_WIDTH[1]:
+                kind = 'leg'
+            elif width <= BODY_WIDTH[1]:
+                kind = 'body'
+            else:
+                kind = 'wide'
+            clusters.append(Cluster(group, pts, centre, width, kind))
         return clusters
 
-    def _hypotheses(self, foreground, points, distances):
-        legs, result = [], []
-        for rays, centre, width in self._clusters(foreground, points, distances):
-            if LEG_WIDTH[0] <= width <= LEG_WIDTH[1]:
-                legs.append((rays, centre))
-            elif BODY_WIDTH[0] < width <= BODY_WIDTH[1]:
-                result.append(Hypothesis(_behind(centre, BODY_OFFSET), 'body', rays))
-
-        # Pair legs greedily, closest pairs first.
-        pairs = sorted(
-            (np.linalg.norm(a[1] - b[1]), i, j)
-            for i, a in enumerate(legs) for j, b in enumerate(legs) if i < j
-        )
-        used = set()
-        for spacing, i, j in pairs:
-            if i in used or j in used or not LEG_PAIR[0] <= spacing <= LEG_PAIR[1]:
-                continue
-            a, b = legs[i], legs[j]
-            if abs(np.linalg.norm(a[1]) - np.linalg.norm(b[1])) > LEG_RANGE_DIFFERENCE:
-                continue
-            used.update((i, j))
-            centre = _behind((a[1] + b[1]) / 2, LEG_OFFSET)
-            result.append(Hypothesis(centre, 'pair', np.concatenate((a[0], b[0]))))
-        for i, (rays, centre) in enumerate(legs):
-            if i not in used:
-                result.append(Hypothesis(_behind(centre, LEG_OFFSET), 'leg', rays))
+    # ---------------------------------------------------- association
+    def _candidates(self, track, clusters):
+        """Everything near the track's prediction that could be this person."""
+        prediction = track.position
+        near = [c for c in clusters
+                if np.min(np.linalg.norm(c.points - prediction, axis=1)) <= MAX_GATE_DISTANCE]
+        result = []
+        small = [c for c in near if c.kind in ('leg', 'speck')]
+        for c in near:
+            if c.kind == 'wide':
+                inside = np.linalg.norm(c.points - prediction, axis=1) <= PART_RADIUS
+                if np.count_nonzero(inside) >= 2:
+                    result.append(Hypothesis(_behind(c.points[inside].mean(axis=0), BODY_OFFSET),
+                                             'part', c.rays[inside]))
+            else:
+                offset = BODY_OFFSET if c.kind == 'body' else LEG_OFFSET
+                result.append(Hypothesis(_behind(c.centre, offset), c.kind, c.rays))
+        speed = np.linalg.norm(track.x[2:])
+        across = np.array([-track.x[3], track.x[2]]) / speed if speed > STANCE_SPEED else None
+        for i, a in enumerate(small):
+            for b in small[i + 1:]:
+                if a.kind == b.kind == 'speck':
+                    continue
+                if across is not None and abs((b.centre - a.centre) @ across) > STANCE_WIDTH:
+                    continue          # one leg of two people walking one behind the other
+                if _leg_pair(a.centre, b.centre):
+                    centre = (_behind(a.centre, LEG_OFFSET) + _behind(b.centre, LEG_OFFSET)) / 2
+                    h = Hypothesis(centre, 'pair', np.concatenate((a.rays, b.rays)))
+                    h.cost = max(0., np.linalg.norm(a.centre - b.centre) - TYPICAL_LEG_SPACING)
+                    result.append(h)
         return result
 
-    # -------------------------------------------------------- tracking
-    def _associate(self, hypotheses, now, distances, valid):
-        candidates = sorted(
-            (track.distance(h), ti, hi)
-            for ti, track in enumerate(self.tracks) for hi, h in enumerate(hypotheses)
-            if np.linalg.norm(h.position - track.position) <= MAX_GATE_DISTANCE
-        )
-        matched_tracks, matched_hypotheses = set(), set()
+    def _associate(self, clusters, now, distances, valid):
+        used = np.zeros(len(distances), dtype=bool)
+        options = []
+        for ti, track in enumerate(self.tracks):
+            for h in self._candidates(track, clusters):
+                offset = float(np.linalg.norm(h.position - track.position))
+                if offset > MAX_GATE_DISTANCE:
+                    continue
+                if offset > NEAR_GATE and track.distance(h) > GATE:
+                    continue
+                if h.kind == 'speck' and not track.confirmed:
+                    continue          # specks only keep established people alive
+                options.append((offset + KIND_COST[h.kind] + h.cost, ti, h))
+        options.sort(key=lambda o: o[:2])
+
+        matched, one_legged = set(), []
         # Confirmed tracks choose first: an established person keeps its ID.
         for confirmed_pass in (True, False):
-            for d2, ti, hi in candidates:
+            for _, ti, h in options:
                 track = self.tracks[ti]
-                close = np.linalg.norm(hypotheses[hi].position - track.position) <= NEAR_GATE
-                if track.confirmed != confirmed_pass or (d2 > GATE and not close):
+                if track.confirmed != confirmed_pass or ti in matched or np.any(used[h.rays]):
                     continue
-                if ti in matched_tracks or hi in matched_hypotheses:
-                    continue
-                matched_tracks.add(ti)
-                matched_hypotheses.add(hi)
-                track.correct(hypotheses[hi], now)
+                matched.add(ti)
+                used[h.rays] = True
+                track.correct(h, now)
+                if h.kind != 'pair':
+                    one_legged.append(track)      # a leg or arm nearby may still be theirs
 
         for ti, track in enumerate(self.tracks):
-            if ti not in matched_tracks:
+            if ti not in matched:
                 track.miss(now, self._in_view(track.position, distances, valid))
 
-        for hi, h in enumerate(hypotheses):
-            if hi in matched_hypotheses:
-                continue
-            # A lone leg next to a tracked person is that person's other leg.
+        for h in self._births(clusters, used):
+            # A lone leg next to a person seen with one leg, as a body (arms) or
+            # not at all is part of that person.
             if h.kind == 'leg' and any(np.linalg.norm(t.position - h.position) < LEG_PAIR[1]
-                                       for t in self.tracks):
+                                       for t in self.tracks
+                                       if t in one_legged or self.tracks.index(t) not in matched):
                 continue
-            lost = [
-                (np.linalg.norm(t.observed - h.position), ti) for ti, t in enumerate(self.tracks)
-                if t.confirmed and ti not in matched_tracks and t.last_seen < now
-                and np.linalg.norm(t.observed - h.position) <= REACQUIRE_DISTANCE
-            ]
-            if lost:
-                _, ti = min(lost)
-                matched_tracks.add(ti)
-                self.tracks[ti].reacquire(h, now)
+            beside_someone = any(np.linalg.norm(self.tracks[ti].position - h.position) < 2 * DUPLICATE_DISTANCE
+                                 for ti in matched)
+            # Leftovers right next to someone already explained never take over a lost ID.
+            revived = None if beside_someone else self._revive(h, now, matched)
+            if revived is not None:
+                matched.add(revived)
                 continue
             self.tracks.append(_Track(h, now))
+
+    def _births(self, clusters, used):
+        """Hypotheses for new people from the returns no track explained."""
+        legs, result = [], []
+        for c in clusters:
+            free = ~used[c.rays]
+            if c.kind == 'speck' or not np.any(free):
+                continue
+            if c.kind == 'wide':
+                if c.width <= 2 * BODY_WIDTH[1]:
+                    result.extend(Hypothesis(_behind(part.mean(axis=0), BODY_OFFSET), 'body', rays)
+                                  for rays, part in _slices(c.rays[free], c.points[free]))
+            elif not np.all(free):
+                continue              # partly explained by someone: not a new person
+            elif c.kind == 'leg':
+                legs.append(c)
+            else:
+                result.append(Hypothesis(_behind(c.centre, BODY_OFFSET), 'body', c.rays))
+
+        # Pair legs greedily, closest pairs first.
+        pairs = sorted((np.linalg.norm(a.centre - b.centre), i, j)
+                       for i, a in enumerate(legs) for j, b in enumerate(legs) if i < j)
+        paired = set()
+        for _, i, j in pairs:
+            if i in paired or j in paired or not _leg_pair(legs[i].centre, legs[j].centre):
+                continue
+            paired.update((i, j))
+            centre = (_behind(legs[i].centre, LEG_OFFSET) + _behind(legs[j].centre, LEG_OFFSET)) / 2
+            result.append(Hypothesis(centre, 'pair', np.concatenate((legs[i].rays, legs[j].rays))))
+        result.extend(Hypothesis(_behind(c.centre, LEG_OFFSET), 'leg', c.rays)
+                      for i, c in enumerate(legs) if i not in paired)
+        return result
+
+    def _revive(self, h, now, matched):
+        """Give a new observation the ID of a person lost nearby a moment ago."""
+        options = [
+            (np.linalg.norm(t.observed - h.position), ti) for ti, t in enumerate(self.tracks)
+            if t.confirmed and ti not in matched and t.last_seen < now
+            and np.linalg.norm(t.observed - h.position) <= REACQUIRE_DISTANCE
+        ]
+        if options:
+            _, ti = min(options)
+            self.tracks[ti].reacquire(h, now)
+            return ti
+        lost = [
+            (np.linalg.norm(t.observed - h.position), k) for k, (t, since) in enumerate(self.lost)
+            if np.linalg.norm(t.observed - h.position)
+            <= REACQUIRE_DISTANCE + LOST_SPEED * (now - since)
+        ]
+        if not lost:
+            return None
+        _, k = min(lost)
+        track, _ = self.lost.pop(k)
+        track.reacquire(h, now)
+        self.tracks.append(track)
+        return len(self.tracks) - 1
 
     def _in_view(self, position, distances, valid):
         """Would the scanner see something at this position (nothing nearer in front)?"""
@@ -376,7 +473,13 @@ class Detector:
         return bool(np.min(measured) > np.linalg.norm(position) - .25)
 
     def _expire(self, now):
-        kept = [t for t in self.tracks if not t.expired(now)]
+        kept = []
+        for track in self.tracks:
+            if not track.expired(now):
+                kept.append(track)
+            elif track.confirmed:
+                self.lost.append((track, now))
+        self.lost = [(t, since) for t, since in self.lost if now - since <= LOST_MEMORY]
         # Two tracks on one person: keep the more established one.
         kept.sort(key=lambda t: (not t.confirmed, -t.hits))
         unique = []
@@ -392,6 +495,22 @@ class Detector:
 
     def _people(self, now):
         return [t.person(now) for t in self.tracks if t.confirmed and now - t.last_seen <= SHOW_COASTING]
+
+
+def _leg_pair(a, b):
+    """Could two leg clusters belong to one person?"""
+    return LEG_PAIR[0] <= np.linalg.norm(a - b) <= LEG_PAIR[1] \
+        and abs(np.linalg.norm(a) - np.linalg.norm(b)) <= LEG_RANGE_DIFFERENCE
+
+
+def _slices(rays, points):
+    """Cut a wide blob (people shoulder to shoulder) into person-wide slices."""
+    start = 0
+    for i in range(1, len(points) + 1):
+        if i == len(points) or np.linalg.norm(points[i] - points[start]) > BODY_WIDTH[1] * .6:
+            if i - start >= 2:
+                yield rays[start:i], points[start:i]
+            start = i
 
 
 def _behind(surface_point, offset):

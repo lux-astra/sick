@@ -17,7 +17,10 @@ from .protocol import crc16
 
 SCAN_PERIOD = .03          # s, measured from a real S3000 recording (about 33 scans/s)
 LEG_RADIUS = .06           # m
+TORSO_RADIUS = .16         # m, scanner mounted at hip/torso height
+ARM_RADIUS = .045          # m
 NOISE = .01                # m, range noise (1 sigma)
+NO_RETURN = .05            # m, what the real scanner reports when nothing reflects
 
 
 @dataclass
@@ -29,6 +32,7 @@ class Walker:
     pauses: dict[int, float] = field(default_factory=dict)   # waypoint index -> seconds standing
     leave: float | None = None             # s when the person leaves the scene
     stance: float = .2                     # m between the legs (side by side)
+    shape: str = 'legs'                    # 'legs' (scanner near the floor) or 'body' (torso + arms)
 
     def __post_init__(self):
         points = np.asarray(self.path + self.path[:1], dtype=float)
@@ -67,8 +71,14 @@ class Walker:
         return np.array([1., 0.])
 
     def legs(self, t):
+        """Circles the scanner plane cuts through: (centre, radius)."""
         centre, heading, walking = self.state(t)
         side = np.array([-heading[1], heading[0]])
+        if self.shape == 'body':
+            swing = .15 * math.sin(2 * math.pi * 1.0 * (t - self.start)) if walking else 0.
+            return [(centre, TORSO_RADIUS),
+                    (centre + side * .24 + heading * swing, ARM_RADIUS),
+                    (centre - side * .24 - heading * swing, ARM_RADIUS)]
         # About one stride per second; the legs swing in opposite directions.
         swing = .22 * math.sin(2 * math.pi * 1.0 * (t - self.start)) if walking else 0.
         left = centre + side * self.stance / 2 + heading * swing
@@ -87,6 +97,11 @@ class Scene:
     count: int = 381
     noise: float = NOISE
     seed: int = 1
+    # Real-data effects (all off by default, see tools/evaluate.py for realistic values):
+    dropout: float = 0.          # chance a ray gets no return at all (reported as NO_RETURN)
+    person_dropout: float = 0.   # extra chance on people (dark clothing)
+    edge_flicker: float = 0.     # chance a ray at a depth edge returns its neighbour's surface
+    outliers: float = 0.         # chance of a heavy-tailed range error (up to +-10 cm)
 
     def __post_init__(self):
         self.angles = np.radians(-5 + np.arange(self.count) * 190 / (self.count - 1))
@@ -126,7 +141,26 @@ class Scene:
                 closer = hit < ranges
                 ranges = np.where(closer, hit, ranges)
                 owner[closer] = k
+        if self.edge_flicker:
+            # The beam footprint straddles a depth edge: sometimes the other surface answers.
+            jump_left = np.abs(np.diff(ranges, prepend=ranges[0])) > .3
+            jump_right = np.abs(np.diff(ranges, append=ranges[-1])) > .3
+            flick = self.rng.random(self.count) < self.edge_flicker
+            left = np.r_[ranges[0], ranges[:-1]]
+            right = np.r_[ranges[1:], ranges[-1]]
+            take_left = flick & jump_left & (left > ranges)
+            take_right = flick & jump_right & (right > ranges) & ~take_left
+            ranges = np.where(take_left, left, np.where(take_right, right, ranges))
+            owner = np.where(take_left | take_right, -1, owner)
         ranges = ranges + self.rng.normal(0, self.noise, self.count)
+        if self.outliers:
+            wild = self.rng.random(self.count) < self.outliers
+            ranges = ranges + wild * self.rng.uniform(-.1, .1, self.count)
+        if self.dropout or self.person_dropout:
+            chance = self.dropout + self.person_dropout * (owner >= 0)
+            lost = self.rng.random(self.count) < chance
+            ranges = np.where(lost, NO_RETURN, ranges)
+            owner = np.where(lost, -1, owner)
         ranges = np.clip(ranges, .01, 81.91)
         return (ranges, owner) if with_owner else ranges
 

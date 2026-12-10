@@ -114,6 +114,26 @@ class AcquisitionTests(unittest.TestCase):
             if master is not None:
                 os.close(master)
 
+    def test_record_saves_the_raw_stream_for_replay(self):
+        import tempfile
+        master, slave = pty.openpty()
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'rec.bin')
+            worker = Acquisition('serial', port=os.ttyname(slave), record=path)
+            frames = make_frame(7) + make_frame(8)
+            try:
+                worker.start()
+                time.sleep(.15)
+                os.write(master, frames)
+                time.sleep(.3)
+            finally:
+                worker.stop()
+                os.close(master)
+                os.close(slave)
+            with open(path, 'rb') as f:
+                self.assertEqual(f.read(), frames)
+            self.assertEqual([s.number for s in StreamDecoder().feed(open(path, 'rb').read())], [7, 8])
+
 
 if __name__ == '__main__':
     unittest.main()

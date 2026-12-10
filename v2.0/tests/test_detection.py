@@ -60,6 +60,50 @@ class DetectorTests(unittest.TestCase):
         shown = [len(r.people) for t, r, _ in run(scene, 18) if 7 < t < 18]   # standing still from t = 5 s
         self.assertGreater(np.mean(shown), .97)
 
+    def test_people_walking_close_together_stay_apart(self):
+        # Two people 65 cm apart, walking side by side, with real-data dropouts and edge flicker.
+        scene = Scene(walkers=[Walker([(-4, 3), (4, 3)], speed=.9, start=1.),
+                               Walker([(-4, 3.65), (4, 3.65)], speed=.9, start=1.)],
+                      noise=.012, dropout=.03, person_dropout=.08, edge_flicker=.25, outliers=.01)
+        ids = [set(), set()]
+        hits = total = 0
+        for t, result, truth in run(scene, 9):
+            if t < 2.5:
+                continue
+            for k, centre, visible in truth:
+                if not visible:
+                    continue
+                total += 1
+                distance, person = nearest(result.people, centre)
+                if distance < .3:
+                    hits += 1
+                    ids[k].add(person.id)
+        self.assertGreater(hits / total, .9)
+        self.assertEqual([len(i) for i in ids], [1, 1], ids)
+        self.assertFalse(ids[0] & ids[1])
+
+    def test_briefly_lost_person_comes_back_with_the_same_id(self):
+        scene = Scene(walkers=[Walker([(-4, 3), (4, 3)], speed=1., start=1.)])
+        empty = Scene()
+        hidden = (4., 5.2)                   # e.g. something dark: no returns from the person
+
+        def modify(t, ranges):
+            return empty.ranges(t) if hidden[0] <= t < hidden[1] else ranges
+
+        before = after = None
+        for t, result, truth in run(scene, 8, modify=modify):
+            if not truth:
+                continue
+            distance, person = nearest(result.people, truth[0][1])
+            if 3.5 < t < hidden[0] and distance < .3:
+                before = person.id
+            if hidden[1] + .5 < t and distance < .3:
+                after = person.id
+            if hidden[0] + 1.1 < t < hidden[1]:
+                self.assertEqual(result.people, [], 'marker should be gone while nothing is seen')
+        self.assertIsNotNone(before)
+        self.assertEqual(after, before)
+
     def test_blinded_scans_are_skipped(self):
         scene = Scene()
         detector = Detector()

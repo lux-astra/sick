@@ -35,6 +35,9 @@ class RangeTests(unittest.TestCase):
         self.assertIn('--list-ports', check_source('/dev/does-not-exist', None))
         self.assertIsNone(check_source(None, __file__))
         self.assertIsNone(check_source(None, None))
+        self.assertIn('--port', check_source(None, None, '/tmp/x.bin'))
+        self.assertIn('Cannot write', check_source(__file__, None, '/proc/no/such/folder/x.bin'))
+        self.assertIsNone(check_source(__file__, None, os.path.join(os.path.dirname(__file__), 'x.bin')))
         self.assertEqual(build_parser().parse_args(['--speed', '2,5']).speed, 2.5)
         for bad in ('0', '-1', 'nan', 'inf', 'abc', '1000'):
             with self.assertRaises(SystemExit), open(os.devnull, 'w') as null:

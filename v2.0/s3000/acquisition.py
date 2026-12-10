@@ -29,8 +29,9 @@ class Snapshot:
 
 
 class Acquisition:
-    def __init__(self, mode='demo', port='', baud=500000, replay='', speed=1.):
+    def __init__(self, mode='demo', port='', baud=500000, replay='', speed=1., record=''):
         self.mode, self.port, self.baud, self.replay = mode, port, baud, replay
+        self.record = record             # live mode: also save the raw stream to this file
         self.speed = max(.05, speed)
         self.decoder = StreamDecoder()
         self.detector = Detector()
@@ -86,14 +87,19 @@ class Acquisition:
         port.port = self.port
         port.open()
         self._set_state('Verbunden · warte auf Scans')
+        recording = open(self.record, 'ab') if self.record else None
         try:
             while not self._stop.is_set():
                 data = port.read(max(1, min(4096, port.in_waiting)))
+                if recording and data:
+                    recording.write(data)    # raw bytes, replay with --replay FILE
                 for scan in self.decoder.feed(data):
                     self._process(scan, time.monotonic())
-                    self._set_state('Empfange Scans')
+                    self._set_state('Empfange Scans' + (' · Aufnahme' if recording else ''))
         finally:
             port.close()
+            if recording:
+                recording.close()
 
     def _run_replay(self):
         self._set_state('Wiedergabe')

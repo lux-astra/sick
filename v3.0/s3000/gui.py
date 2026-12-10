@@ -233,8 +233,9 @@ class ScanWindow(QtWidgets.QWidget):
         self.set_view_range(view_range)
 
         self.timer = QtCore.QTimer(self)
+        self.timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(1000 // fps)
+        self.timer.start((1000 + fps - 1) // fps)
         self.worker.start()
 
     # ----------------------------------------------------------- building
